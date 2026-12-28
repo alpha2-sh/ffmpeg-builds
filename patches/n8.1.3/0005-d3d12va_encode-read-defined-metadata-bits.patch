@@ -1,0 +1,93 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AtlasYang <atlas.yang3598@gmail.com>
+Date: Mon, 28 Dec 2026 10:00:00 +0900
+Subject: [PATCH] d3d12va_encode: read only the defined bits of the resolved
+ metadata
+
+D3D12_VIDEO_ENCODER_OUTPUT_METADATA has 64-bit fields, but every defined
+error flag lies in the low 32 bits. Some drivers write only those, so the
+high half can hold what was in the buffer before. The whole field was
+compared, and a good picture then counted as a failed encode, for example
+with "Encode failed 12370169552430956544", whose low half is zero.
+
+Read the low half of the error flags, of the number of written bytes and
+of the AV1 subregion size. None of the sizes can reach 4 GiB.
+
+Also unmap the metadata buffer when one of the checks fails.
+
+Upstream-Status: Pending
+---
+diff --git a/libavcodec/d3d12va_encode.c b/libavcodec/d3d12va_encode.c
+--- a/libavcodec/d3d12va_encode.c
++++ b/libavcodec/d3d12va_encode.c
+@@ -815,9 +815,10 @@
+                                           D3D12VAEncodePicture *pic, size_t *size)
+ {
+     D3D12_VIDEO_ENCODER_OUTPUT_METADATA *meta = NULL;
++    uint32_t error_flags, written;
+     uint8_t *data;
+     HRESULT hr;
+-    int err;
++    int err = 0;
+ 
+     hr = ID3D12Resource_Map(pic->resolved_metadata, 0, NULL, (void **)&data);
+     if (FAILED(hr)) {
+@@ -827,23 +828,24 @@
+ 
+     meta = (D3D12_VIDEO_ENCODER_OUTPUT_METADATA *)data;
+ 
+-    if (meta->EncodeErrorFlags != D3D12_VIDEO_ENCODER_ENCODE_ERROR_FLAG_NO_ERROR) {
+-        av_log(avctx, AV_LOG_ERROR, "Encode failed %"PRIu64"\n", meta->EncodeErrorFlags);
+-        err = AVERROR(EINVAL);
+-        return err;
+-    }
++    /* Every defined flag and every possible size fits the low 32 bits, and
++     * some drivers leave the high ones unwritten. */
++    error_flags = (uint32_t)meta->EncodeErrorFlags;
++    written     = (uint32_t)meta->EncodedBitstreamWrittenBytesCount;
+ 
+-    if (meta->EncodedBitstreamWrittenBytesCount == 0) {
++    if (error_flags != D3D12_VIDEO_ENCODER_ENCODE_ERROR_FLAG_NO_ERROR) {
++        av_log(avctx, AV_LOG_ERROR, "Encode failed 0x%"PRIx32"\n", error_flags);
++        err = AVERROR(EINVAL);
++    } else if (written == 0) {
+         av_log(avctx, AV_LOG_ERROR, "No bytes were written to encoded bitstream\n");
+         err = AVERROR(EINVAL);
+-        return err;
++    } else {
++        *size = written;
+     }
+ 
+-    *size = meta->EncodedBitstreamWrittenBytesCount;
+-
+     ID3D12Resource_Unmap(pic->resolved_metadata, 0, NULL);
+ 
+-    return 0;
++    return err;
+ }
+ 
+ static int d3d12va_encode_get_coded_data(AVCodecContext *avctx,
+diff --git a/libavcodec/d3d12va_encode_av1.c b/libavcodec/d3d12va_encode_av1.c
+--- a/libavcodec/d3d12va_encode_av1.c
++++ b/libavcodec/d3d12va_encode_av1.c
+@@ -358,16 +358,16 @@
+     }
+ 
+     subregion_meta = (D3D12_VIDEO_ENCODER_FRAME_SUBREGION_METADATA*)(data + sizeof(D3D12_VIDEO_ENCODER_OUTPUT_METADATA));
+-    if (subregion_meta->bSize == 0) {
++    /* As in d3d12va_encode_get_buffer_size(), only the low 32 bits are reliable. */
++    *size = (uint32_t)subregion_meta->bSize;
++    if (*size == 0) {
+         av_log(avctx, AV_LOG_ERROR, "No subregion metadata found\n");
+         err = AVERROR(EINVAL);
+-        return err;
+     }
+-    *size = subregion_meta->bSize;
+ 
+     ID3D12Resource_Unmap(pic->resolved_metadata, 0, NULL);
+ 
+-    return 0;
++    return err;
+ }
+ 
+ static int d3d12va_encode_av1_get_coded_data(AVCodecContext *avctx,
