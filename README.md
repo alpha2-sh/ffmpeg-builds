@@ -311,6 +311,17 @@ grows a long-running process without bound:
   (a mapped host-visible buffer of 3 x width x height + 64 KiB per close, about
   6 MiB at 1080p).
 
+Three more fixes in 8.1.3 are not yet upstream:
+
+- The Vulkan decoders ask for the driver's decode status where the queue family
+  has one. A picture that did not decode carries
+  `FF_DECODE_ERROR_DECODE_SLICES` in `AVFrame.decode_error_flags`; before, it was
+  returned as a good one.
+- With frame threads a Vulkan decoder keeps a frame until its semaphore was
+  waited for. A change of resolution could destroy the semaphore first.
+- The D3D12VA encoders read the 32 bits of an output metadata field that drivers
+  define. Undefined high bits made a good picture count as a failed encode.
+
 The related `b672ae390537` (encoded session parameters freed in
 `init_base_units()`) is already in 8.1.3.
 

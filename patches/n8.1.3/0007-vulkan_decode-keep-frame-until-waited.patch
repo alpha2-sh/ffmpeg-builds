@@ -1,0 +1,78 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AtlasYang <atlas.yang3598@gmail.com>
+Date: Mon, 28 Dec 2026 10:00:00 +0900
+Subject: [PATCH] vulkan_decode: keep the frame until its semaphore was waited for
+
+FFVulkanDecodePicture waits on a semaphore that the frame owns. With frame
+threads another thread's picture can hold the private data longer than the
+frame, for example after a change of resolution, and vkWaitSemaphores then
+gets a destroyed semaphore. Keep a reference to the frame until the wait is
+done.
+
+Upstream-Status: Pending
+---
+diff --git a/libavcodec/vulkan_decode.c b/libavcodec/vulkan_decode.c
+index 6dd7463..525437d 100644
+--- a/libavcodec/vulkan_decode.c
++++ b/libavcodec/vulkan_decode.c
+@@ -170,7 +170,8 @@ static AVFrame *vk_get_dpb_pool(FFVulkanDecodeShared *ctx)
+     return avf;
+ }
+ 
+-static void init_frame(FFVulkanDecodeContext *dec, FFVulkanDecodePicture *vkpic)
++static int init_frame(FFVulkanDecodeContext *dec, FFVulkanDecodePicture *vkpic,
++                      const AVFrame *pic)
+ {
+     FFVulkanDecodeShared *ctx = dec->shared_ctx;
+     FFVulkanFunctions *vk = &ctx->s.vkfn;
+@@ -185,6 +186,8 @@ static void init_frame(FFVulkanDecodeContext *dec, FFVulkanDecodePicture *vkpic)
+     vkpic->destroy_image_view = vk->DestroyImageView;
+     vkpic->wait_semaphores = vk->WaitSemaphores;
+     vkpic->invalidate_memory_ranges = vk->InvalidateMappedMemoryRanges;
++
++    return av_buffer_replace(&vkpic->frame_ref, pic->buf[0]);
+ }
+ 
+ int ff_vk_decode_prepare_frame(FFVulkanDecodeContext *dec, AVFrame *pic,
+@@ -201,7 +204,9 @@ int ff_vk_decode_prepare_frame(FFVulkanDecodeContext *dec, AVFrame *pic,
+     if (vkpic->view.ref[0])
+         return 0;
+ 
+-    init_frame(dec, vkpic);
++    err = init_frame(dec, vkpic, pic);
++    if (err < 0)
++        return err;
+ 
+     if (ctx->common.layered_dpb && alloc_dpb) {
+         vkpic->view.ref[0] = ctx->common.layered_view;
+@@ -259,7 +264,9 @@ int ff_vk_decode_prepare_frame_sdr(FFVulkanDecodeContext *dec, AVFrame *pic,
+     if (vkpic->view.ref[0])
+         return 0;
+ 
+-    init_frame(dec, vkpic);
++    err = init_frame(dec, vkpic, pic);
++    if (err < 0)
++        return err;
+ 
+     for (int i = 0; i < av_pix_fmt_count_planes(frames->sw_format); i++) {
+         if (alloc_dpb) {
+@@ -814,6 +821,7 @@ void ff_vk_decode_free_frame(AVHWDeviceContext *dev_ctx, FFVulkanDecodePicture *
+      * the time we submitted the image for decoding. */
+     if (vp->sem)
+         vp->wait_semaphores(hwctx->act_dev, &sem_wait, UINT64_MAX);
++    av_buffer_unref(&vp->frame_ref);
+ 
+     /* Free slices data */
+     av_buffer_unref(&vp->slices_buf);
+diff --git a/libavcodec/vulkan_decode.h b/libavcodec/vulkan_decode.h
+index 5585745..b9b0408 100644
+--- a/libavcodec/vulkan_decode.h
++++ b/libavcodec/vulkan_decode.h
+@@ -100,6 +100,7 @@ typedef struct FFVulkanDecodePicture {
+         VkImageAspectFlags              aspect_ref[AV_NUM_DATA_POINTERS]; /* Only used for out-of-place decoding */
+     } view;
+ 
++    AVBufferRef                    *frame_ref;      /* Owns the semaphore below */
+     VkSemaphore                     sem;
+     uint64_t                        sem_value;
+ 
