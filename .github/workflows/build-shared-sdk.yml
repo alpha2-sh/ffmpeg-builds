@@ -10,10 +10,11 @@ on:
         required: true
         type: choice
         options:
+          - "n8.1.4"
           - "n8.1.3"
           - "n9.0.1"
           - "n8.0.3"
-        default: "n8.1.3"
+        default: "n8.1.4"
       draft_release:
         description: "Create the GitHub Release as a draft"
         required: false
@@ -44,6 +45,7 @@ jobs:
           case "$ffmpeg_tag" in
             n8.0.3) source_sha256="6136812ea6d4e68bdba27e33c2a94382711cdf4f8602ffef056ff792bd6f9818" ;;
             n8.1.3) source_sha256="7138d28c96d9d3e3af4ee3d8cad72741f8ffb40da90c1112235dea3ecd3178a3" ;;
+            n8.1.4) source_sha256="8155bdaf6640bfcec206d543a152832d1737a225eb64edf7d9e4f912f0f04bac" ;;
             n9.0.1) source_sha256="cf38e0e28c7e5605942c4a77755349b0145804a397af37eb1fb4c77cb237f635" ;;
             *) echo "unsupported FFmpeg tag: $ffmpeg_tag" >&2; exit 1 ;;
           esac
