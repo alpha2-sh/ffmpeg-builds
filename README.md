@@ -4,7 +4,7 @@ This repository has two independent LGPL-only release lines for Windows, Linux
 and macOS:
 
 - statically linked `ffmpeg` and `ffprobe` command line executables;
-- FFmpeg 8.0.3, 8.1.3 and 9.0.1 shared SDKs for dynamic-link consumers such as rsmpeg.
+- FFmpeg 8.0.3, 8.1.3, 8.1.4 and 9.0.1 shared SDKs for dynamic-link consumers such as rsmpeg.
 
 They use separate workflows, scripts, asset names and release tags. The shared SDK
 pipeline does not change the existing static CLI artifacts. Keeping both here
@@ -110,11 +110,11 @@ The NVIDIA driver is needed for NVENC only: the libraries load and every other
 codec works without it. The static CLI release line is unchanged and does not
 include NVENC.
 
-FFmpeg 8.0.3, 8.1.3 and 9.0.1 include Vulkan hardware decoding for H.264, HEVC and
-AV1, plus H.264 and HEVC Vulkan encoders. The pinned Vulkan 1.4 headers also
-enable VP9 decoding and AV1 encoding at build time. Actual codec/profile support
-must be queried at runtime and varies by GPU and driver. Software codecs remain
-available as a fallback when the caller does not force a hardware device.
+FFmpeg 8.0.3, 8.1.3, 8.1.4 and 9.0.1 include Vulkan hardware decoding for H.264,
+HEVC and AV1, plus H.264 and HEVC Vulkan encoders. The pinned Vulkan 1.4 headers
+also enable VP9 decoding and AV1 encoding at build time. Actual codec/profile
+support must be queried at runtime and varies by GPU and driver. Software codecs
+remain available as a fallback when the caller does not force a hardware device.
 
 ---
 
@@ -207,9 +207,9 @@ distribution.
 ## FFmpeg 8 and 9 shared SDKs
 
 The **Build FFmpeg shared SDK (LGPL)** workflow is a separate release pipeline
-for dynamic-link consumers such as `rsmpeg`. It offers FFmpeg 8.0.3, 8.1.3 and
-9.0.1 (default 8.1.3) and produces dynamically linked SDK archives for the same
-four targets as the static CLI pipeline.
+for dynamic-link consumers such as `rsmpeg`. It offers FFmpeg 8.0.3, 8.1.3,
+8.1.4 and 9.0.1 (default 8.1.4) and produces dynamically linked SDK archives for
+the same four targets as the static CLI pipeline.
 
 Each archive contains:
 
@@ -297,12 +297,13 @@ built source is exactly the tag plus every patch in order, and records each one
 publishes the patch files beside the upstream source, since they are part of the
 corresponding source.
 
-FFmpeg 8.0.3 and 8.1.3 both carry `0661ef6bb3e5` (H.264 frees a picture's
-hardware data before its frame, so a Vulkan decoder no longer waits on a
-destroyed semaphore after an SPS change) and `ddfa842088cd` (the Vulkan encoder
-destroys the image views of pictures still queued at close). FFmpeg 8.1.3 also
-carries two fixes for memory that every Vulkan encoder session leaked, which
-grows a long-running process without bound:
+FFmpeg 8.0.3 and 8.1.3 carry `0661ef6bb3e5` (H.264 frees a picture's hardware
+data before its frame, so a Vulkan decoder no longer waits on a destroyed
+semaphore after an SPS change); 8.1.4 includes it. FFmpeg 8.0.3, 8.1.3 and 8.1.4
+carry `ddfa842088cd` (the Vulkan encoder destroys the image views of pictures
+still queued at close). FFmpeg 8.1.3 and 8.1.4 also carry two fixes for memory
+that every Vulkan encoder session leaked, which grows a long-running process
+without bound:
 
 - `569674ac8dc0`: the H.264, HEVC and AV1 Vulkan encoders close their CBS
   context on close (1 MiB write buffer per session).
@@ -311,7 +312,7 @@ grows a long-running process without bound:
   (a mapped host-visible buffer of 3 x width x height + 64 KiB per close, about
   6 MiB at 1080p).
 
-Three more fixes in 8.1.3 are not yet upstream:
+Three more fixes in 8.1.3 and 8.1.4 are not yet upstream:
 
 - The Vulkan decoders ask for the driver's decode status where the queue family
   has one. A picture that did not decode carries
@@ -323,7 +324,7 @@ Three more fixes in 8.1.3 are not yet upstream:
   define. Undefined high bits made a good picture count as a failed encode.
 
 The related `b672ae390537` (encoded session parameters freed in
-`init_base_units()`) is already in 8.1.3.
+`init_base_units()`) is already in 8.1.3 and later.
 
 Release tags and assets use the `ffmpeg-<version>-shared-*` naming scheme, so they
 cannot collide with the static CLI releases. Each release also includes the
@@ -332,9 +333,9 @@ exact signed upstream source archive and checksums.
 ### Building the shared SDK locally
 
 ```sh
-export FFMPEG_TAG=n8.1.3 # n8.0.3 and n9.0.1 are also supported
-export VERSION=8.1.3
-export ASSET_BASE=ffmpeg-8.1.3-shared-linux-x64
+export FFMPEG_TAG=n8.1.4 # n8.0.3, n8.1.3 and n9.0.1 are also supported
+export VERSION=8.1.4
+export ASSET_BASE=ffmpeg-8.1.4-shared-linux-x64
 bash scripts/install-build-tools.sh
 bash scripts/build-shared-sdk-deps.sh
 bash scripts/build-shared-sdk.sh

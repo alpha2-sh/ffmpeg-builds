@@ -1,0 +1,266 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AtlasYang <atlas.yang3598@gmail.com>
+Date: Mon, 28 Dec 2026 10:00:00 +0900
+Subject: [PATCH] vulkan_decode: report the decode status the driver gives
+
+A Vulkan decoder returned every picture as good, also one whose slices the
+driver could not decode, so a damaged file played on with wrong pictures
+where the software decoder reports an error.
+
+Where the decode queue family has queryResultStatusSupport, put a
+VK_QUERY_TYPE_RESULT_STATUS_ONLY_KHR query around each decode and set
+FF_DECODE_ERROR_DECODE_SLICES on the frame when the decode did not
+complete. The status is read when the frame is output, or when its
+execution context is used again.
+
+Upstream-Status: Pending
+---
+diff --git a/libavcodec/vulkan_decode.c b/libavcodec/vulkan_decode.c
+index 9ab8d45..6dd7463 100644
+--- a/libavcodec/vulkan_decode.c
++++ b/libavcodec/vulkan_decode.c
+@@ -374,6 +374,122 @@ int ff_vk_decode_add_slice(AVCodecContext *avctx, FFVulkanDecodePicture *vp,
+     return 0;
+ }
+ 
++/* The execution context a slot belongs to must not be started or freed while
++ * the slot holds a status, and the slot has to be locked. */
++static void status_resolve(FFVulkanDecodeShared *ctx, FFVkExecContext *exec)
++{
++    FFVulkanDecodeStatusSlot *slot = &ctx->status[exec->idx];
++    FFVulkanFunctions *vk = &ctx->s.vkfn;
++    int32_t *data;
++
++    if (!slot->status)
++        return;
++
++    vk->WaitForFences(ctx->s.hwctx->act_dev, 1, &exec->fence, VK_TRUE, UINT64_MAX);
++    if (ff_vk_exec_get_query(&ctx->s, exec, (void **)&data, 0) == VK_SUCCESS) {
++        slot->status->result = data[0];
++        slot->status->known  = 1;
++    }
++    av_refstruct_unref(&slot->status);
++}
++
++static void status_release(FFVulkanDecodeShared *ctx, FFVkExecContext *exec)
++{
++    if (!ctx->status)
++        return;
++
++    ff_mutex_lock(&ctx->status[exec->idx].lock);
++    status_resolve(ctx, exec);
++    ff_mutex_unlock(&ctx->status[exec->idx].lock);
++}
++
++/* A frame holds one status per submission: two for a pair of fields. */
++typedef struct FrameStatus {
++    FFVulkanDecodeShared *ctx;
++    struct {
++        FFVulkanDecodeStatus *status;
++        FFVkExecContext *exec;
++    } decode[2];
++} FrameStatus;
++
++static void frame_status_free(void *priv)
++{
++    FrameStatus *fs = priv;
++
++    for (int i = 0; i < FF_ARRAY_ELEMS(fs->decode); i++)
++        av_refstruct_unref(&fs->decode[i].status);
++    av_refstruct_unref(&fs->ctx);
++    av_free(fs);
++}
++
++static int frame_status_check(void *logctx, AVFrame *frame)
++{
++    FrameDecodeData *fdd = frame->private_ref;
++    FrameStatus *fs = fdd->hwaccel_priv;
++
++    for (int i = 0; i < FF_ARRAY_ELEMS(fs->decode); i++) {
++        FFVulkanDecodeStatus *status = fs->decode[i].status;
++        FFVulkanDecodeStatusSlot *slot;
++
++        if (!status)
++            continue;
++
++        slot = &fs->ctx->status[fs->decode[i].exec->idx];
++        ff_mutex_lock(&slot->lock);
++        if (slot->status == status)
++            status_resolve(fs->ctx, fs->decode[i].exec);
++        ff_mutex_unlock(&slot->lock);
++
++        if (status->known && status->result != VK_QUERY_RESULT_STATUS_COMPLETE_KHR) {
++            av_log(logctx, AV_LOG_ERROR, "The driver reports a decode error: %d\n",
++                   status->result);
++            frame->decode_error_flags |= FF_DECODE_ERROR_DECODE_SLICES;
++        }
++    }
++
++    return 0;
++}
++
++static int frame_status_add(FFVulkanDecodeShared *ctx, FFVkExecContext *exec,
++                            AVFrame *pic)
++{
++    FrameDecodeData *fdd = pic->private_ref;
++    FrameStatus *fs;
++    FFVulkanDecodeStatus *status;
++
++    if (!ctx->status || !fdd)
++        return 0;
++
++    fs = fdd->hwaccel_priv;
++    if (!fs) {
++        fs = av_mallocz(sizeof(*fs));
++        if (!fs)
++            return AVERROR(ENOMEM);
++        fs->ctx                = av_refstruct_ref(ctx);
++        fdd->hwaccel_priv      = fs;
++        fdd->hwaccel_priv_free = frame_status_free;
++        fdd->post_process      = frame_status_check;
++    }
++
++    for (int i = 0; i < FF_ARRAY_ELEMS(fs->decode); i++) {
++        if (fs->decode[i].status)
++            continue;
++
++        status = av_refstruct_allocz(sizeof(*status));
++        if (!status)
++            return AVERROR(ENOMEM);
++        fs->decode[i].status = status;
++        fs->decode[i].exec   = exec;
++
++        ff_mutex_lock(&ctx->status[exec->idx].lock);
++        ctx->status[exec->idx].status = av_refstruct_ref(status);
++        ff_mutex_unlock(&ctx->status[exec->idx].lock);
++        break;
++    }
++
++    return 0;
++}
++
+ static int create_empty_session_parameters(AVCodecContext *avctx,
+                                            FFVulkanDecodeShared *ctx,
+                                            VkVideoSessionParametersKHR *empty_session_params)
+@@ -538,6 +654,7 @@ int ff_vk_decode_frame(AVCodecContext *avctx,
+     vp->decode_info.srcBufferRange  = data_size;
+ 
+     /* Start command buffer recording */
++    status_release(ctx, exec);
+     err = ff_vk_exec_start(&ctx->s, exec);
+     if (err < 0)
+         return err;
+@@ -666,11 +783,19 @@ int ff_vk_decode_frame(AVCodecContext *avctx,
+ 
+     /* Start, use parameters, decode and end decoding */
+     vk->CmdBeginVideoCodingKHR(cmd_buf, &decode_start);
++    if (ctx->status)
++        vk->CmdBeginQuery(cmd_buf, ctx->exec_pool.query_pool, exec->query_idx, 0);
+     vk->CmdDecodeVideoKHR(cmd_buf, &vp->decode_info);
++    if (ctx->status)
++        vk->CmdEndQuery(cmd_buf, ctx->exec_pool.query_pool, exec->query_idx);
+     vk->CmdEndVideoCodingKHR(cmd_buf, &decode_end);
+ 
+     /* End recording and submit for execution */
+-    return ff_vk_exec_submit(&ctx->s, exec);
++    err = ff_vk_exec_submit(&ctx->s, exec);
++    if (err < 0)
++        return err;
++
++    return frame_status_add(ctx, exec, pic);
+ }
+ 
+ void ff_vk_decode_free_frame(AVHWDeviceContext *dev_ctx, FFVulkanDecodePicture *vp)
+@@ -712,6 +837,13 @@ static void free_common(AVRefStructOpaque unused, void *obj)
+     FFVulkanContext *s = &ctx->s;
+ 
+     /* Wait on and free execution pool */
++    if (ctx->status) {
++        for (int i = 0; i < ctx->exec_pool.pool_size; i++) {
++            status_release(ctx, &ctx->exec_pool.contexts[i]);
++            ff_mutex_destroy(&ctx->status[i].lock);
++        }
++        av_freep(&ctx->status);
++    }
+     ff_vk_exec_pool_free(&ctx->s, &ctx->exec_pool);
+ 
+     /* This also frees all references from this pool */
+@@ -1294,7 +1426,7 @@ int ff_vk_decode_init(AVCodecContext *avctx)
+     FFVulkanDecodeContext *dec = avctx->internal->hwaccel_priv_data;
+     FFVulkanDecodeShared *ctx;
+     FFVulkanContext *s;
+-    int async_depth;
++    int async_depth, status_queries;
+     const VkVideoProfileInfoKHR *profile;
+     const FFVulkanDecodeDescriptor *vk_desc;
+ 
+@@ -1353,11 +1485,24 @@ int ff_vk_decode_init(AVCodecContext *avctx)
+     /* Make sure there are enough async contexts for each thread */
+     async_depth = FFMAX(async_depth, avctx->thread_count);
+ 
+-    err = ff_vk_exec_pool_init(s, ctx->qf, &ctx->exec_pool,
+-                               async_depth, 0, 0, 0, profile);
++    status_queries = !DECODER_IS_SDR(avctx->codec_id) &&
++                     s->query_props[ctx->qf->idx].queryResultStatusSupport;
++    err = ff_vk_exec_pool_init(s, ctx->qf, &ctx->exec_pool, async_depth,
++                               status_queries, VK_QUERY_TYPE_RESULT_STATUS_ONLY_KHR,
++                               0, profile);
+     if (err < 0)
+         goto fail;
+ 
++    if (status_queries) {
++        ctx->status = av_calloc(ctx->exec_pool.pool_size, sizeof(*ctx->status));
++        if (!ctx->status) {
++            err = AVERROR(ENOMEM);
++            goto fail;
++        }
++        for (int i = 0; i < ctx->exec_pool.pool_size; i++)
++            ff_mutex_init(&ctx->status[i].lock, NULL);
++    }
++
+     if (!DECODER_IS_SDR(avctx->codec_id)) {
+         err = ff_vk_video_common_init(avctx, s, &ctx->common, &session_create);
+         if (err < 0)
+diff --git a/libavcodec/vulkan_decode.h b/libavcodec/vulkan_decode.h
+index c75f071..5585745 100644
+--- a/libavcodec/vulkan_decode.h
++++ b/libavcodec/vulkan_decode.h
+@@ -24,6 +24,8 @@
+ #include "hwaccel_internal.h"
+ #include "internal.h"
+ 
++#include "libavutil/thread.h"
++
+ #include "vulkan_video.h"
+ 
+ typedef struct FFVulkanDecodeDescriptor {
+@@ -35,12 +37,29 @@ typedef struct FFVulkanDecodeDescriptor {
+     VkExtensionProperties ext_props;
+ } FFVulkanDecodeDescriptor;
+ 
++/**
++ * What the driver says of one submitted decode. Shared by the execution
++ * context it was submitted on, until that is used again, and by the frame.
++ */
++typedef struct FFVulkanDecodeStatus {
++    VkQueryResultStatusKHR result;
++    int known;
++} FFVulkanDecodeStatus;
++
++typedef struct FFVulkanDecodeStatusSlot {
++    AVMutex lock;
++    FFVulkanDecodeStatus *status;
++} FFVulkanDecodeStatusSlot;
++
+ typedef struct FFVulkanDecodeShared {
+     FFVulkanContext s;
+     FFVkVideoCommon common;
+     AVVulkanDeviceQueueFamily *qf;
+     FFVkExecPool exec_pool;
+ 
++    /* One per execution context, NULL if the queue family has no status queries */
++    FFVulkanDecodeStatusSlot *status;
++
+     AVBufferPool *buf_pool;
+ 
+     VkVideoCapabilitiesKHR caps;

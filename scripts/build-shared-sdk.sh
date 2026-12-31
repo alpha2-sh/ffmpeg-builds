@@ -7,9 +7,9 @@
 set -euo pipefail
 . "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 
-: "${FFMPEG_TAG:?FFMPEG_TAG must be n8.0.3, n8.1.3 or n9.0.1}"
+: "${FFMPEG_TAG:?FFMPEG_TAG must be n8.0.3, n8.1.3, n8.1.4 or n9.0.1}"
 case "$FFMPEG_TAG" in
-    n8.0.3|n8.1.3|n9.0.1) ;;
+    n8.0.3|n8.1.3|n8.1.4|n9.0.1) ;;
     *) echo "unsupported shared SDK FFmpeg tag: $FFMPEG_TAG" >&2; exit 1 ;;
 esac
 
